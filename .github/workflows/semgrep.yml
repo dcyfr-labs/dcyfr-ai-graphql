@@ -11,29 +11,91 @@ on:
 permissions:
   contents: read
 
+# A green Semgrep check must mean rules actually ran. Until 2026-12 this job
+# could pass without scanning anything: `semgrep ci` swallowed an invalid rule
+# bundle ("1 configs were invalid") or a missing token ("run `semgrep login`")
+# and exited 0 because there were "no blocking findings". Three guards close
+# that gap:
+#   1. `--no-suppress-errors`, so Semgrep's own errors fail the run.
+#   2. The token step fails when SEMGREP_APP_TOKEN should be present but is empty.
+#   3. The verify step fails unless the output reports `Rules run: N` with N > 0.
+#
+# Runs that legitimately get no repository secrets (Dependabot PRs and PRs from
+# forks) are not skipped and not failed: they run a community-rules scan
+# (`p/default`, no token, no upload) with non-blocking findings, and say so in
+# a warning annotation and the job summary. That still proves the code was
+# scanned, without pretending the org policy was applied.
+
 jobs:
   semgrep:
     name: Semgrep
     runs-on: ubuntu-latest
     timeout-minutes: 20
     container:
-      image: semgrep/semgrep:1.140.0
-    # Skip on dependabot PRs — secrets aren't available there, would noise-fail.
-    if: github.actor != 'dependabot[bot]'
+      # 1.140.0 could no longer parse the Supply Chain policy served from
+      # semgrep.dev (unknown rule fields such as `path` and `taint_unify_vars`),
+      # so every full `semgrep ci` run rejected the whole bundle from late
+      # November 2026. Pinned by tag and digest; bump both together.
+      image: semgrep/semgrep:1.188.0@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
+      - name: Check Semgrep token
+        id: mode
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+          # Dependabot runs get Dependabot secrets, not Actions secrets, and fork
+          # PRs get no secrets at all. Everything else must have the token.
+          NO_SECRETS_EXPECTED: ${{ github.actor == 'dependabot[bot]' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
+        run: |
+          if [ -n "$SEMGREP_APP_TOKEN" ]; then
+            echo "mode=ci" >> "$GITHUB_OUTPUT"
+            echo "Semgrep mode: org policy (semgrep ci)" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$NO_SECRETS_EXPECTED" = "true" ]; then
+            echo "mode=community" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Semgrep org policy not applied::This run has no repository secrets (actor $GITHUB_ACTOR, event $GITHUB_EVENT_NAME), so it scans with the community p/default rules instead of the semgrep.dev org policy. Findings are reported but do not block."
+            echo "Semgrep mode: community rules (p/default), no token on this run (actor $GITHUB_ACTOR). Org policy NOT applied; findings non-blocking." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error title=SEMGREP_APP_TOKEN missing::SEMGREP_APP_TOKEN is expected on this $GITHUB_EVENT_NAME run in $GITHUB_REPOSITORY but is empty, so semgrep ci cannot fetch the org policy and would scan nothing."
+            exit 1
+          fi
+
       - name: Run Semgrep
+        id: scan
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          EVENT: ${{ github.event_name }}
+          SEMGREP_APP_TOKEN: ${{ steps.mode.outputs.mode == 'ci' && secrets.SEMGREP_APP_TOKEN || '' }}
         # The weekly full-repo sweep was being SIGKILLed (exit 137) partway through
         # loading the ~85k Supply Chain rules: the hosted-runner image bump on
-        # 2026-07-20 left the job short of memory, and every scheduled run in every
-        # repo has failed since. Dependabot already owns supply-chain alerting here,
-        # so the cron scans Code (SAST) only. PR runs are diff-scans, small enough
-        # to keep both products, and remain the pre-merge gate.
-        run: semgrep ci ${{ github.event_name == 'schedule' && '--code' || '' }}
-        env:
-          # When set, fetches rules from semgrep.dev org and uploads findings
-          # to the dashboard. When unset, falls back to the auto config
-          # (community rules) without upload. Configure org-wide via
-          # gh secret set --org <org> --visibility all SEMGREP_APP_TOKEN
-          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+        # 2026-07-20 left the job short of memory. Dependabot already owns
+        # supply-chain alerting here, so the cron scans Code (SAST) only. PR runs
+        # are diff-scans, small enough to keep both products, and remain the
+        # pre-merge gate.
+        #
+        # The full output goes to semgrep.log for the verify step; the console copy
+        # is cut to 4000 columns per line, because a rule-parse error can print a
+        # 66 MB caret line that makes GitHub drop the head of the job log.
+        run: |
+          if [ "$MODE" = "ci" ]; then
+            set -- semgrep ci --no-suppress-errors
+            if [ "$EVENT" = "schedule" ]; then set -- "$@" --code; fi
+          else
+            set -- semgrep scan --config p/default --metrics=off
+          fi
+          echo "+ $*"
+          # `sh -e`: capture the status with || so the group still records it.
+          { "$@" && rc=0 || rc=$?; echo "$rc" > semgrep.rc; } 2>&1 | tee semgrep.log | cut -c1-4000
+          exit "$(cat semgrep.rc)"
+
+      - name: Verify rules were run
+        if: ${{ !cancelled() && steps.scan.outcome != 'skipped' }}
+        run: |
+          rules=$(grep -aoE 'Rules run: [0-9]+' semgrep.log | tail -1 | grep -oE '[0-9]+$' || true)
+          if [ -z "$rules" ] || [ "$rules" -eq 0 ]; then
+            why=$(grep -aoE 'invalid configuration file found \([^)]*\)|run .semgrep login.[^.]*' semgrep.log | head -1 || true)
+            echo "::error title=Semgrep did not scan::No 'Rules run: N' with N > 0 in the Semgrep output, so no rules were applied. ${why}"
+            echo "Semgrep did NOT scan: no rules were run. ${why}" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Semgrep rules run: $rules" | tee -a "$GITHUB_STEP_SUMMARY"

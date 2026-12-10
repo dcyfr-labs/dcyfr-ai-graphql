@@ -9,7 +9,31 @@ updates:
       day: "monday"
       time: "04:00"
       timezone: "UTC"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 8
+    # Skip releases younger than 7 days. Same age the auto-merge workflow
+    # requires (min-package-age-days), so a grouped PR is old enough to merge
+    # when it opens. Version updates only; security updates are not delayed.
+    cooldown:
+      default-days: 7
+    # Version updates are grouped so a week brings a few PRs, not one per
+    # package. A group that names packages takes them ahead of the
+    # dependency-type groups. A dependency whose update falls outside a
+    # group's update-types is left for the next group, and a major that no
+    # group takes gets its own PR (and stays manual: the auto-merge workflow
+    # only merges patch and minor).
+    groups:
+      # vitest and @vitest/* pin each other exactly, so they move in one PR.
+      vitest:
+        patterns: ["vitest", "@vitest/*"]
+      dev-minor-patch:
+        dependency-type: "development"
+        update-types: ["minor", "patch"]
+      prod-patch:
+        dependency-type: "production"
+        update-types: ["patch"]
+      prod-minor:
+        dependency-type: "production"
+        update-types: ["minor"]
     labels:
       - "dependencies"
       - "automated"
@@ -34,7 +58,15 @@ updates:
       day: "monday"
       time: "04:00"
       timezone: "UTC"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 4
+    # Skip action releases younger than 7 days (version updates only).
+    cooldown:
+      default-days: 7
+    # One PR for all minor and patch action bumps; majors stay separate.
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     labels:
       - "dependencies"
       - "automated"

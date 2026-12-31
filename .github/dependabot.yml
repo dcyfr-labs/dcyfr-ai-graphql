@@ -48,6 +48,12 @@ updates:
       # until the ecosystem supports v17; minor/patch still flow.
       - dependency-name: "graphql"
         update-types: ["version-update:semver-major"]
+      # typescript-eslint does not accept TypeScript 7 yet: with 7.1.2 the lint
+      # job stops with "typescript-eslint does not support TS 7.0".
+      # Lift this when the typescript-eslint release installed here lists 7.x
+      # in its `typescript` peer range; minor/patch still flow.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     assignees:
